@@ -3,7 +3,7 @@
  * Keep Render Alive - dashboard that pings your Render sites on a schedule
  * so they don't spin down. Zero dependencies: Node >= 18 only.
  *
- * Config (.env): ADMIN_PASSWORD, PING_INTERVAL_MINUTES, LOCK_MINUTES, PORT
+ * Config (.env): ADMIN_PASSWORD, PING_INTERVAL_MINUTES (default for new sites), PORT
  * Data: sites.json next to this file (created automatically).
  */
 
@@ -41,11 +41,8 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin';
 if (!process.env.ADMIN_PASSWORD) {
   console.warn('[warn] ADMIN_PASSWORD is not set in .env - using default password "admin". Change it before deploying!');
 }
-const PING_INTERVAL_MINUTES = clampInt(process.env.PING_INTERVAL_MINUTES, 1, 60, 5);
-const INTERVAL_MS = PING_INTERVAL_MINUTES * 60 * 1000;
-const LOCK_MINUTES = clampInt(process.env.LOCK_MINUTES, 1, 1440, 15);
-const LOCK_MS = LOCK_MINUTES * 60 * 1000;
-const MAX_ATTEMPTS = 3;
+const PING_INTERVAL_MINUTES = clampInt(process.env.PING_INTERVAL_MINUTES, 1, 60, 5); // default for new sites
+const MAX_ATTEMPTS = 3; // wrong passwords before lockout (locked until server restart)
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const PING_TIMEOUT_MS = 10000;
 const COOKIE = 'kra_session';
@@ -53,7 +50,7 @@ const DATA_FILE = path.join(ROOT, 'sites.json');
 
 // --- state (in memory: restarts clear sessions + lockout counters) ---------
 const sessions = new Map(); // token -> expiry ts
-const attempts = new Map(); // ip -> { count, lockedUntil }
+const attempts = new Map(); // ip -> { count, locked } (locked until server restart)
 
 let sites = [];
 try {
@@ -64,6 +61,12 @@ for (const s of sites) {
   s.pinging = false;
   if (s.status === 'checking') s.status = 'unknown';
   s.nextPing = null; // ping everything right after (re)start
+  // Backfill name/interval for sites saved before those fields existed.
+  if (typeof s.name !== 'string' || !s.name.trim()) {
+    try { s.name = new URL(s.url).host; } catch { s.name = s.url; }
+  }
+  s.name = s.name.trim().slice(0, 80);
+  s.intervalMinutes = clampInt(s.intervalMinutes, 1, 60, PING_INTERVAL_MINUTES);
 }
 
 function saveSites() {
@@ -76,8 +79,9 @@ function saveSites() {
 
 function publicSite(s) {
   return {
-    id: s.id, url: s.url, status: s.status, statusCode: s.statusCode,
+    id: s.id, url: s.url, name: s.name || s.url, status: s.status, statusCode: s.statusCode,
     responseMs: s.responseMs, error: s.error || null,
+    intervalMinutes: clampInt(s.intervalMinutes, 1, 60, PING_INTERVAL_MINUTES),
     lastPing: s.lastPing || null, nextPing: s.nextPing || null,
     createdAt: s.createdAt || null,
   };
@@ -119,7 +123,7 @@ async function pingSite(site) {
     site.responseMs = Date.now() - start;
     const now = Date.now();
     site.lastPing = new Date(now).toISOString();
-    site.nextPing = new Date(now + INTERVAL_MS).toISOString();
+    site.nextPing = new Date(now + clampInt(site.intervalMinutes, 1, 60, PING_INTERVAL_MINUTES) * 60000).toISOString(); // this site's own interval
     saveSites();
   }
   return site;
@@ -159,23 +163,19 @@ function isAuthed(req) {
 }
 function lockState(ip) {
   const s = attempts.get(ip);
-  if (s && s.lockedUntil && s.lockedUntil <= Date.now()) { attempts.delete(ip); return null; }
-  return s || null;
+  return s && s.locked ? s : null;
 }
 function recordFailed(ip) {
-  const s = attempts.get(ip) || { count: 0, lockedUntil: 0 };
-  s.count += 1;
-  if (s.count >= MAX_ATTEMPTS) { s.lockedUntil = Date.now() + LOCK_MS; s.count = 0; }
+  const s = attempts.get(ip) || { count: 0, locked: false };
+  if (!s.locked) {
+    s.count += 1;
+    if (s.count >= MAX_ATTEMPTS) { s.locked = true; s.count = 0; } // stays locked until server restart
+  }
   attempts.set(ip, s);
   return s;
 }
 function lockedMessage(ip) {
-  const s = lockState(ip);
-  if (s && s.lockedUntil > Date.now()) {
-    const mins = Math.max(1, Math.ceil((s.lockedUntil - Date.now()) / 60000));
-    return 'Too many wrong passwords. This IP is locked for ' + mins + ' minute(s).';
-  }
-  return null;
+  return lockState(ip) ? 'Too many wrong passwords. Login is locked until the server is restarted.' : null;
 }
 function sessionCookie(req, token, maxAgeSec) {
   const secure = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https';
@@ -243,7 +243,7 @@ function loginPage(message) {
         '<input id="password" name="password" type="password" required autofocus autocomplete="current-password" ' +
           'class="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/30" placeholder="••••••••">' +
         '<button type="submit" class="mt-4 w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 active:bg-emerald-700 transition">Log in</button>' +
-        '<p class="mt-4 text-center text-xs text-slate-500">3 wrong passwords locks this IP for ' + LOCK_MINUTES + ' minutes.</p>' +
+        '<p class="mt-4 text-center text-xs text-slate-500">3 wrong passwords locks this IP until the server is restarted.</p>' +
       '</form>' +
       '<p class="mt-4 text-center text-xs text-slate-600">Password is set with ADMIN_PASSWORD in .env</p>' +
     '</main></body></html>';
@@ -268,10 +268,16 @@ function dashboardPage() {
     '<main class="mx-auto max-w-6xl px-4 sm:px-6 py-6 space-y-6">' +
       '<section class="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 sm:p-5">' +
         '<h2 class="text-sm font-bold">Add a website</h2>' +
-        '<p class="text-xs text-slate-400 mt-1 mb-3">Paste your Render URL — it gets pinged right away, then on schedule.</p>' +
-        '<form id="addForm" class="flex flex-col sm:flex-row gap-3">' +
+        '<p class="text-xs text-slate-400 mt-1 mb-3">Give it a name, paste your Render URL, and choose how often to ping it — it gets pinged right away, then on its own schedule.</p>' +
+        '<form id="addForm" class="flex flex-col lg:flex-row gap-3">' +
+          '<input id="nameInput" type="text" maxlength="80" placeholder="Name (e.g. My API)" autocomplete="off" ' +
+            'class="lg:w-56 shrink-0 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/30 placeholder:text-slate-600">' +
           '<input id="urlInput" type="text" inputmode="url" required placeholder="https://your-app.onrender.com" autocomplete="off" ' +
             'class="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-2.5 text-sm outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/30 placeholder:text-slate-600">' +
+          '<div class="flex items-center gap-2 shrink-0 text-xs text-slate-400"><span>Ping every</span>' +
+            '<input id="intervalInput" type="number" min="1" max="60" step="1" value="' + PING_INTERVAL_MINUTES + '" aria-label="Ping interval in minutes" ' +
+            'class="w-20 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-center outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/30">' +
+            '<span>min</span></div>' +
           '<button id="addBtn" type="submit" class="rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 active:bg-emerald-700 transition disabled:opacity-50">Add website</button>' +
         '</form>' +
         '<p id="formError" class="hidden mt-3 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300" role="alert"></p>' +
@@ -298,7 +304,7 @@ var emptyEl = document.getElementById('emptyState');
 var formError = document.getElementById('formError');
 
 document.getElementById('intervalHint').textContent =
-  'Every site is pinged every ' + window.PING_INTERVAL_MINUTES + ' minutes';
+  'New sites ping every ' + window.PING_INTERVAL_MINUTES + ' minutes by default — set your own per site';
 
 function el(tag, cls, text) {
   var e = document.createElement(tag);
@@ -353,11 +359,14 @@ function render() {
   emptyEl.classList.toggle('hidden', sitesData.length > 0);
   listEl.innerHTML = '';
   sitesData.forEach(function (site) {
-    var host = site.url;
-    try { host = new URL(site.url).host; } catch (e) {}
+    var title = site.name;
+    try { if (!title) title = new URL(site.url).host; } catch (e) {}
+    if (!title) title = site.url;
     var card = el('article', 'rounded-2xl border border-slate-800 bg-slate-900/70 p-4 flex flex-col gap-3');
     var top = el('div', 'flex items-start justify-between gap-3');
-    top.appendChild(el('h3', 'font-bold truncate', host));
+    var heading = el('h3', 'font-bold truncate', title);
+    heading.title = title;
+    top.appendChild(heading);
     top.appendChild(statusPill(site.status));
     card.appendChild(top);
     var link = el('a', 'text-sm text-emerald-400 hover:text-emerald-300 hover:underline truncate block', site.url);
@@ -366,9 +375,9 @@ function render() {
     if (site.error) card.appendChild(el('p', 'text-xs text-rose-400 truncate', site.error));
     var grid = el('div', 'grid grid-cols-2 gap-2');
     grid.appendChild(stat('HTTP', site.statusCode != null ? String(site.statusCode) : '—', site.responseMs != null ? site.responseMs + ' ms' : 'no response'));
+    grid.appendChild(stat('Interval', 'every ' + (site.intervalMinutes || window.PING_INTERVAL_MINUTES) + ' min', 'between pings'));
     grid.appendChild(stat('Last ping', fmtAbs(site.lastPing), agoText(site.lastPing), 'last', site.lastPing));
     grid.appendChild(stat('Next ping', fmtAbs(site.nextPing), countdownText(site.nextPing), 'next', site.nextPing));
-    grid.appendChild(stat('Added', fmtAbs(site.createdAt), ''));
     card.appendChild(grid);
     var actions = el('div', 'mt-auto flex gap-2 pt-1');
     var pingBtn = el('button', 'flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-semibold hover:bg-slate-800 transition disabled:opacity-50', 'Ping now');
@@ -403,7 +412,7 @@ listEl.addEventListener('click', function (ev) {
   var action = btn.getAttribute('data-action');
   if (action === 'delete') {
     var site = sitesData.find(function (s) { return s.id === id; });
-    if (!window.confirm('Delete ' + (site ? site.url : 'this site') + '?')) return;
+    if (!window.confirm('Delete ' + (site ? (site.name || site.url) : 'this site') + '?')) return;
     btn.disabled = true;
     fetch('/api/sites/' + encodeURIComponent(id), { method: 'DELETE' }).then(poll).catch(function () { btn.disabled = false; });
   } else if (action === 'ping') {
@@ -414,13 +423,15 @@ listEl.addEventListener('click', function (ev) {
 document.getElementById('addForm').addEventListener('submit', function (ev) {
   ev.preventDefault();
   var input = document.getElementById('urlInput');
+  var nameInput = document.getElementById('nameInput');
+  var intervalInput = document.getElementById('intervalInput');
   var btn = document.getElementById('addBtn');
   formError.classList.add('hidden');
   btn.disabled = true;
   fetch('/api/sites', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ url: input.value })
+    body: JSON.stringify({ url: input.value, name: nameInput.value, intervalMinutes: intervalInput.value })
   }).then(function (r) {
     return r.json().then(function (data) { return { ok: r.ok, data: data }; });
   }).then(function (res) {
@@ -431,6 +442,8 @@ document.getElementById('addForm').addEventListener('submit', function (ev) {
       return;
     }
     input.value = '';
+    nameInput.value = '';
+    intervalInput.value = window.PING_INTERVAL_MINUTES;
     poll();
   }).catch(function () {
     btn.disabled = false;
@@ -472,7 +485,7 @@ const server = http.createServer(async (req, res) => {
         return redirect(res, '/', { 'set-cookie': sessionCookie(req, token, Math.floor(SESSION_TTL_MS / 1000)) });
       }
       const state = recordFailed(ip);
-      if (state.lockedUntil > Date.now()) return sendHtml(res, 429, loginPage(lockedMessage(ip)));
+      if (state.locked) return sendHtml(res, 429, loginPage(lockedMessage(ip)));
       const left = MAX_ATTEMPTS - state.count;
       return sendHtml(res, 401, loginPage('Incorrect password. ' + left + ' attempt(s) left before lockout.'));
     }
@@ -503,8 +516,15 @@ const server = http.createServer(async (req, res) => {
         try { normalized = normalizeUrl(parsed.url); }
         catch (e) { return sendJson(res, 400, { error: e.message }); }
         if (sites.some((s) => s.url === normalized)) return sendJson(res, 409, { error: 'That website is already being pinged.' });
+        let intervalMinutes = PING_INTERVAL_MINUTES; // per-site interval, from the add form
+        if (parsed.intervalMinutes !== undefined && parsed.intervalMinutes !== null && String(parsed.intervalMinutes).trim() !== '') {
+          const n = Number(parsed.intervalMinutes);
+          if (!Number.isInteger(n) || n < 1 || n > 60) return sendJson(res, 400, { error: 'Ping interval must be a whole number between 1 and 60 minutes.' });
+          intervalMinutes = n;
+        }
+        const cleanName = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 80) : '';
         const site = {
-          id: crypto.randomUUID(), url: normalized, status: 'checking',
+          id: crypto.randomUUID(), url: normalized, name: cleanName || new URL(normalized).host, intervalMinutes, status: 'checking',
           statusCode: null, responseMs: null, error: null,
           lastPing: null, nextPing: null, createdAt: new Date().toISOString(), pinging: false,
         };
@@ -544,6 +564,6 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log('Keep Render Alive listening on http://' + HOST + ':' + PORT);
-  console.log('Ping interval: ' + PING_INTERVAL_MINUTES + ' minute(s) | Sites loaded: ' + sites.length);
+  console.log('Default ping interval: ' + PING_INTERVAL_MINUTES + ' minute(s) | Sites loaded: ' + sites.length);
   pingDue().catch(() => {});
 });

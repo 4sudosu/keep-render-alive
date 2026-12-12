@@ -32,20 +32,21 @@ Ping every website every 5 minutes from a tiny, password-protected Node.js dashb
 
 <div align="center">
   <img src="assets/login.jpg" alt="Password login screen" width="480">
-  <br><em>Password-protected login. 3 wrong passwords lock that IP for 15 minutes.</em>
+  <br><em>Password-protected login. 3 wrong passwords lock that IP until the server is restarted.</em>
 </div>
 
 ## Features
 
 | Feature | Details |
 | --- | --- |
-| Automatic pings | Every site is pinged on a schedule (default every 5 minutes, Render spins down after ~15) |
+| Automatic pings | Every site is pinged on its own schedule (default every 5 minutes, Render spins down after ~15) |
+| Name & interval per site | When adding a site, give it your own name and choose its ping interval (1–60 minutes) |
 | Instant first check | A site is pinged the moment you add it, and all sites are pinged on dashboard startup |
 | Live status per site | Up/Down badge, HTTP status code, response time, error message if down |
 | Last & next ping | Exact times plus a live “x ago” / countdown that updates every second |
 | Manual controls | **Ping now** and **Delete** on every card |
 | Password protection | Single admin password from `.env`, HttpOnly session cookie |
-| Lockout | 3 wrong passwords lock that IP for `LOCK_MINUTES` (default 15) |
+| Lockout | 3 wrong passwords lock that IP **until the server is restarted** — no timed auto-unlock |
 | Fresh start security | Restarting the server forces a new login and clears lockouts |
 | Zero dependencies | Plain Node.js — no `npm install` needed, nothing to build |
 | Persistent | Your site list is saved in `sites.json` and survives restarts |
@@ -53,7 +54,7 @@ Ping every website every 5 minutes from a tiny, password-protected Node.js dashb
 ## How it works
 
 ```
-┌────────────────────────────┐        GET every 5 min        ┌─────────────────────────────┐
+┌────────────────────────────┐      GET on each schedule     ┌─────────────────────────────┐
 │  Keep Render Alive         │  ───────────────────────────► │  your-app.onrender.com      │
 │  (dashboard on your VPS /  │                               │  (stays awake because it     │
 │   panel / Render)          │  ◄─────────────────────────── │   keeps receiving requests)  │
@@ -144,18 +145,17 @@ All settings live in `.env` (see [`.env.example`](.env.example)):
 | --- | --- | --- |
 | `ADMIN_PASSWORD` | `admin` ⚠️ | Dashboard password. **Always change this** — the server warns you if it is unset |
 | `PORT` | `3000` | Port to listen on. On Pterodactyl the allocated `SERVER_PORT` is used automatically |
-| `PING_INTERVAL_MINUTES` | `5` | Minutes between pings for each site (1–60) |
-| `LOCK_MINUTES` | `15` | How long an IP stays locked after 3 wrong passwords (1–1440) |
+| `PING_INTERVAL_MINUTES` | `5` | Default ping interval (minutes, 1–60) for **new** sites. Each site keeps the interval set when it was added |
 
 Where to set them: `.env` file on VPS/panel/local · **Environment** tab on Render.
 
 ## Usage
 
 1. **Log in** with your admin password.
-   - 3 wrong attempts from the same IP → locked for `LOCK_MINUTES` (the correct password is refused until the lock expires or the server restarts).
-   - Every server restart logs everyone out and clears all lockouts — a fresh login is always required after a restart.
-2. **Add a website** — paste a Render URL (with or without `https://`) and hit *Add website*. Duplicates are rejected.
-3. **Read the card** — status badge, HTTP code, response time, **Last ping** (“0s ago”, “3m ago”…) and **Next ping** (countdown to the next automatic ping).
+   - 3 wrong attempts from the same IP → that IP is locked **until the server is restarted** (the correct password is refused until then — there is no timed unlock).
+   - Every server restart logs everyone out and clears all lockouts — a fresh login is always required after a restart, and restarting is the only way a locked IP gets back in.
+2. **Add a website** — give it a **name** (optional; defaults to the host name), paste the Render URL (with or without `https://`), and set its **ping interval** in minutes (1–60, defaults to `PING_INTERVAL_MINUTES`). Hit *Add website* — duplicates are rejected.
+3. **Read the card** — your name for the site, status badge, HTTP code, response time, its **Interval**, **Last ping** (“0s ago”, “3m ago”…) and **Next ping** (countdown to the next automatic ping).
 4. **Ping now** anytime, or **Delete** a site you no longer need.
 
 Your list is stored in `sites.json` next to `server.js` (created automatically). Back this file up if you move hosts — that's the only state besides `.env`.
@@ -165,7 +165,7 @@ Your list is stored in `sites.json` next to `server.js` (created automatically).
 ## Security
 
 - Always use a long, unique `ADMIN_PASSWORD`, and serve the dashboard over **HTTPS** (panel domain, Render URL, or a reverse proxy) so the password and session cookie stay encrypted. Cookies automatically get the `Secure` flag behind HTTPS.
-- Lockout is **per IP**, so an attacker can't lock you out of your own dashboard. Behind a trusted reverse proxy, the first `X-Forwarded-For` IP is used — only trust this if your proxy strips client-supplied headers.
+- Lockout is **per IP** and lasts **until the server is restarted**, so an attacker can't lock you out of your own dashboard from a different IP, and can't brute-force through the lock either — even the correct password is refused while locked. Behind a trusted reverse proxy, the first `X-Forwarded-For` IP is used — only trust this if your proxy strips client-supplied headers.
 - `.env` and `sites.json` are gitignored — never commit them. The public repo contains no secrets.
 - There is a single admin account by design; share the password only with people you trust with the dashboard.
 
@@ -203,7 +203,7 @@ That is Render putting the *dashboard itself* to sleep. Use an always-on plan fo
 By design: on Pterodactyl the allocated port (`SERVER_PORT`) wins over `PORT` in `.env`, so the panel can route traffic to the app. On a VPS, set `PORT` in `.env` as usual.
 
 **I'm locked out after wrong passwords**
-Wait `LOCK_MINUTES` minutes, or restart the server (lockouts are stored in memory and reset on restart — you'll need to log in again, which is the point).
+Restart the server (stop/start in your panel, or restart the process on a VPS). Lockouts are kept only in memory and last until that restart, by design — you'll need to log in again afterwards, which is the point.
 
 **Two sites, same URL**
 Duplicates are rejected with a message. Edit the URL by deleting and re-adding the site.

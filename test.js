@@ -30,7 +30,7 @@ async function waitReady(base, child) {
 }
 
 async function startServer(port) {
-  const env = { ...process.env, PORT: String(port), ADMIN_PASSWORD: PASS, PING_INTERVAL_MINUTES: '5', LOCK_MINUTES: '15' };
+  const env = { ...process.env, PORT: String(port), ADMIN_PASSWORD: PASS, PING_INTERVAL_MINUTES: '5' };
   delete env.SERVER_PORT;
   const child = spawn(process.execPath, ['server.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = '';
@@ -76,12 +76,12 @@ async function main() {
     assert.equal(r.status, 401, 'unauthenticated /api/status must be 401');
     console.log('ok - unauthenticated API returns 401');
 
-    // 3 wrong passwords lock the IP - even the correct password is then refused.
+    // 3 wrong passwords lock the IP until restart - even the correct password is then refused.
     for (let i = 0; i < 3; i++) await login(base, 'wrong-' + i);
     r = await login(base, PASS);
     assert.equal(r.status, 429, 'correct password must be refused while locked, got ' + r.status);
-    assert.match(await r.text(), /locked/i);
-    console.log('ok - 3 wrong passwords lock the IP (429)');
+    assert.match(await r.text(), /locked until the server is restarted/i);
+    console.log('ok - 3 wrong passwords lock the IP until server restart (429)');
 
     // Restart clears the lock (in-memory) and forces a fresh login.
     await stopServer(server);
@@ -99,20 +99,24 @@ async function main() {
     assert.match(html, /Last ping/);
     console.log('ok - dashboard page renders');
 
-    // Add a site: pinged immediately, last/next ping populated.
+    // Add a site with a name + custom interval: pinged immediately, fields stored.
     r = await fetch(base + '/api/sites', {
       method: 'POST', headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ url: targetUrl }),
+      body: JSON.stringify({ url: targetUrl, name: 'Test Site', intervalMinutes: 10 }),
     });
     assert.equal(r.status, 201, 'add site must return 201, got ' + r.status);
     const site = await r.json();
     assert.equal(site.status, 'up');
     assert.equal(site.statusCode, 200);
+    assert.equal(site.name, 'Test Site');
+    assert.equal(site.intervalMinutes, 10);
     assert.ok(site.lastPing && site.nextPing, 'lastPing/nextPing must be set');
     assert.ok(Date.parse(site.nextPing) > Date.parse(site.lastPing), 'nextPing must be after lastPing');
-    console.log('ok - add website pings immediately (last/next ping set)');
+    const gapMin = (Date.parse(site.nextPing) - Date.parse(site.lastPing)) / 60000;
+    assert.ok(gapMin > 9 && gapMin < 11, 'next ping must be ~10 min after last ping (per-site interval), got ' + gapMin);
+    console.log('ok - add website with name + custom interval pings immediately');
 
-    // Duplicate + invalid URLs are rejected.
+    // Duplicate, invalid URL and invalid interval are rejected; name/interval default sensibly.
     r = await fetch(base + '/api/sites', {
       method: 'POST', headers: { cookie, 'content-type': 'application/json' },
       body: JSON.stringify({ url: targetUrl }),
@@ -123,7 +127,22 @@ async function main() {
       body: JSON.stringify({ url: 'http://' }),
     });
     assert.equal(r.status, 400, 'invalid URL must be 400, got ' + r.status);
-    console.log('ok - duplicate (409) and invalid URL (400) rejected');
+    r = await fetch(base + '/api/sites', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ url: targetUrl.replace(/\/$/, '') + '/interval-test', intervalMinutes: 0 }),
+    });
+    assert.equal(r.status, 400, 'invalid interval must be 400, got ' + r.status);
+    r = await fetch(base + '/api/sites', {
+      method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ url: targetUrl.replace(/\/$/, '') + '/defaults' }),
+    });
+    assert.equal(r.status, 201, 'add with defaults must return 201, got ' + r.status);
+    const defaulted = await r.json();
+    assert.equal(defaulted.name, new URL(targetUrl).host, 'name must default to the host');
+    assert.equal(defaulted.intervalMinutes, 5, 'interval must default to 5');
+    r = await fetch(base + '/api/sites/' + defaulted.id, { method: 'DELETE', headers: { cookie } });
+    assert.equal(r.status, 200);
+    console.log('ok - duplicate (409), invalid URL/interval (400) rejected, defaults work');
 
     // Status list + manual ping + delete.
     r = await fetch(base + '/api/status', { headers: { cookie } });
