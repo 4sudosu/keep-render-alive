@@ -1,0 +1,14 @@
+{
+  "name": "keep-render-alive",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dashboard that pings Render websites on a schedule so they don't spin down",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

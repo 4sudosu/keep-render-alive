@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: keep-render-alive
+    runtime: node
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      - key: ADMIN_PASSWORD
+        sync: false # you set this in the Render dashboard when deploying
+      - key: PING_INTERVAL_MINUTES
+        value: "5"
+      - key: LOCK_MINUTES
+        value: "15"

@@ -1,0 +1,4 @@
+.env
+sites.json
+sites.json.tmp
+node_modules/
