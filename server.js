@@ -563,7 +563,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log('Keep Render Alive listening on http://' + HOST + ':' + PORT);
+  console.log('Keep Render Alive listening on ' + (HOST === '0.0.0.0' ? 'port ' + PORT + ' (all interfaces - open your panel address with this port in the browser)' : 'http://' + HOST + ':' + PORT));
   console.log('Default ping interval: ' + PING_INTERVAL_MINUTES + ' minute(s) | Sites loaded: ' + sites.length);
   pingDue().catch(() => {});
 });
